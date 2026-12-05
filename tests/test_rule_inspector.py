@@ -151,6 +151,84 @@ class RuleInspectorTest(unittest.TestCase):
         self.assertIn("cart/CLAUDE.md", report["Claude Code"]["expected_missing_from_list"])
         self.assertIn("cart/CLAUDE.md", output.read_text(encoding="utf-8"))
 
+    def test_baseline_cli_distinguishes_newly_missing_from_still_missing(self):
+        command = [sys.executable, "-B", "rule_inspector.py", "--repo", "fixtures/checkout",
+                   "--cwd", "cart", "cart/pricing.py", "--claude-loaded",
+                   "fixtures/claude-observed.jsonl", "--json"]
+        before = subprocess.run(
+            [*command, "--codex-loaded", "fixtures/codex-loaded.json"],
+            check=True, cwd=REPO, capture_output=True, text=True, encoding="utf-8")
+        baseline = self.root / "baseline.json"
+        baseline.write_text(before.stdout, encoding="utf-8")
+        after_evidence = self.root / "after.json"
+        after_evidence.write_text('["AGENTS.md"]', encoding="utf-8")
+        output = self.root / "comparison.html"
+        after = subprocess.run(
+            [*command, "--codex-loaded", str(after_evidence), "--baseline", str(baseline),
+             "--html", str(output)],
+            check=True, cwd=REPO, capture_output=True, text=True, encoding="utf-8")
+
+        report = json.loads(after.stdout)
+        comparison = report["comparison"]
+        self.assertEqual(comparison["Codex"]["newly_missing"], ["cart/AGENTS.override.md"])
+        self.assertEqual(comparison["Codex"]["still_missing"], [])
+        self.assertEqual(comparison["Claude Code"]["newly_missing"], [])
+        self.assertEqual(comparison["Claude Code"]["still_missing"],
+                         ["cart/CLAUDE.md", "cart/cart-instructions.md"])
+        finding = "Newly missing from supplied evidence: cart/AGENTS.override.md"
+        self.assertIn(finding, tool.render_text(report))
+        self.assertIn(finding, output.read_text(encoding="utf-8"))
+
+    def test_baseline_distinguishes_empty_evidence_from_no_evidence(self):
+        empty = self.root / "empty.json"
+        empty.write_text("[]", encoding="utf-8")
+        observed = self.root / "observed.json"
+        observed.write_text('["AGENTS.md"]', encoding="utf-8")
+        before = tool.make_report(self.root, self.cart, self.target, self.options(codex_loaded=empty))
+        after = tool.make_report(self.root, self.cart, self.target, self.options(codex_loaded=observed))
+        unknown = tool.make_report(self.root, self.cart, self.target, self.options())
+
+        known = tool.compare_reports(before, after)["Codex"]
+        self.assertEqual(known["recovered"], ["AGENTS.md"])
+        self.assertEqual(known["still_missing"], ["cart/AGENTS.override.md"])
+        for unavailable in (tool.compare_reports(before, unknown)["Codex"],
+                            tool.compare_reports(unknown, after)["Codex"]):
+            self.assertEqual(unavailable["status"], "insufficient_evidence")
+            self.assertNotIn("newly_missing", unavailable)
+
+    def test_baseline_separates_expectation_changes_from_startup_omissions(self):
+        (self.root / ".git").mkdir()
+        (self.root / ".goosehints").write_text("root hints", encoding="utf-8")
+        before_evidence = self.root / "before.json"
+        before_evidence.write_text('[".goosehints", "AGENTS.md", "cart/AGENTS.md"]', encoding="utf-8")
+        after_evidence = self.root / "after.json"
+        after_evidence.write_text('[".goosehints"]', encoding="utf-8")
+        before = tool.make_report(self.root, self.root, self.target,
+                                  self.options(goose_loaded=before_evidence))
+        after = tool.make_report(self.root, self.root, self.target,
+                                 self.options(goose_loaded=after_evidence, goose_context_file=[".goosehints"]))
+
+        comparison = tool.compare_reports(before, after)["Goose"]
+        self.assertEqual(comparison["no_longer_expected"], ["AGENTS.md"])
+        self.assertEqual(comparison["newly_missing"], [])
+        reverse_comparison = tool.compare_reports(after, before)["Goose"]
+        self.assertEqual(reverse_comparison["newly_expected"], ["AGENTS.md"])
+        self.assertEqual(reverse_comparison["recovered"], [])
+
+    def test_baseline_rejects_mismatched_target_and_malformed_input(self):
+        current = tool.make_report(self.root, self.cart, self.target, self.options())
+        baseline = self.root / "baseline.json"
+        command = [sys.executable, "-B", "rule_inspector.py", "--repo", str(self.root), "--cwd",
+                   "cart", "cart/pricing.py", "--baseline", str(baseline)]
+        for data, message in (
+                ({**current, "target": "cart/other.py"}, "same working directory and target"),
+                ([], "Baseline must be an Inspector JSON report")):
+            with self.subTest(message=message):
+                baseline.write_text(json.dumps(data), encoding="utf-8")
+                result = subprocess.run(command, cwd=REPO, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

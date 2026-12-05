@@ -249,16 +249,64 @@ def loaded_paths(evidence: Path, root: Path, *, allow_claude_events: bool = True
     return observed, excluded
 
 
+def expected_startup_paths(files: list[dict]) -> set[str]:
+    return {row["path"] for row in files
+            if row["phase"] == "startup" and row["state"] == "expected"}
+
+
 def evidence_rows(rows: list[Rule], evidence: Path | None, root: Path,
                   *, allow_claude_events: bool = True) -> dict:
     result = {"files": [asdict(rule) for rule in rows], "evidence_provided": evidence is not None}
     if evidence is not None:
         loaded, excluded = loaded_paths(evidence, root, allow_claude_events=allow_claude_events)
         predicted = {rule.path for rule in rows}
-        startup = {rule.path for rule in rows if rule.phase == "startup" and rule.state == "expected"}
+        startup = expected_startup_paths(result["files"])
         result.update(observed=sorted(loaded), expected_missing_from_list=sorted(startup - loaded),
                       observed_elsewhere=sorted(loaded - predicted), external_paths_excluded=excluded)
     return result
+
+
+def compare_reports(baseline: dict, current: dict) -> dict:
+    if not isinstance(baseline, dict):
+        raise ValueError("Baseline must be an Inspector JSON report.")
+    if any(baseline.get(key) != current[key] for key in ("working_directory", "target")):
+        raise ValueError("Baseline and current report must use the same working directory and target.")
+
+    comparison = {}
+    for provider in PROVIDERS:
+        if provider not in baseline:
+            comparison[provider] = {"status": "no_baseline"}
+            continue
+        before, after = baseline[provider], current[provider]
+        if (not isinstance(before, dict) or not isinstance(before.get("files"), list)
+                or not isinstance(before.get("evidence_provided"), bool)
+                or not all(isinstance(row, dict)
+                           and all(isinstance(row.get(key), str) for key in ("path", "phase", "state"))
+                           for row in before["files"])):
+            raise ValueError(f"Invalid {provider} data in the baseline report.")
+        if before["evidence_provided"] and (
+                not isinstance(before.get("observed"), list)
+                or not all(isinstance(path, str) for path in before["observed"])):
+            raise ValueError(f"Invalid {provider} observation list in the baseline report.")
+
+        old_expected = expected_startup_paths(before["files"])
+        new_expected = expected_startup_paths(after["files"])
+        result = {
+            "status": "insufficient_evidence",
+            "newly_expected": sorted(new_expected - old_expected),
+            "no_longer_expected": sorted(old_expected - new_expected),
+        }
+        if before["evidence_provided"] and after["evidence_provided"]:
+            common = old_expected & new_expected
+            old_seen, new_seen = set(before["observed"]), set(after["observed"])
+            result.update(
+                status="compared",
+                newly_missing=sorted(common & (old_seen - new_seen)),
+                still_missing=sorted(common - old_seen - new_seen),
+                recovered=sorted(common & (new_seen - old_seen)),
+            )
+        comparison[provider] = result
+    return comparison
 
 
 def make_report(root: Path, cwd: Path, target: Path, options: argparse.Namespace) -> dict:
@@ -302,6 +350,27 @@ def make_report(root: Path, cwd: Path, target: Path, options: argparse.Namespace
     }
 
 
+def comparison_lines(comparison: dict) -> list[str]:
+    labels = {
+        "newly_expected": "Newly expected at startup",
+        "no_longer_expected": "No longer expected at startup",
+        "newly_missing": "Newly missing from supplied evidence",
+        "still_missing": "Missing from both observation lists",
+        "recovered": "Newly present in supplied evidence",
+    }
+    lines = []
+    for provider in PROVIDERS:
+        result = comparison[provider]
+        lines.append(provider)
+        if result["status"] == "no_baseline":
+            lines.append("  Provider absent from baseline.")
+        elif result["status"] == "insufficient_evidence":
+            lines.append("  Observation comparison unavailable. Supply evidence for both runs.")
+        lines.extend(f"  {label}: {', '.join(result[key]) or 'none'}"
+                     for key, label in labels.items() if key in result)
+    return lines
+
+
 def render_text(report: dict) -> str:
     result = [
         f"Working directory: {report['working_directory']}",
@@ -325,6 +394,8 @@ def render_text(report: dict) -> str:
                 result.append(f"  Outside-repo paths excluded: {data['external_paths_excluded']}")
         else:
             result.append("  No observation list supplied.")
+    if "comparison" in report:
+        result.extend(["", "Compared with baseline", *comparison_lines(report["comparison"])])
     result.extend(["", *report["notes"]])
     return "\n".join(result)
 
@@ -339,6 +410,7 @@ def render_html(report: dict) -> str:
         ".providers{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,25rem),1fr));gap:1rem}"
         "section{background:white;border:1px solid #d7ded6;padding:1.25rem;border-radius:.75rem}"
         "li{margin-bottom:.8rem}code{overflow-wrap:anywhere;color:#163c35}small{display:block;color:#4c5852}"
+        "pre{white-space:pre-wrap;overflow-wrap:anywhere}"
         "a{color:#11564d}</style><h1>Agent Rule Inspector</h1>",
         f"<p>Working directory <code>{e(report['working_directory'])}</code> · "
         f"Target <code>{e(report['target'])}</code></p><div class=providers>",
@@ -361,7 +433,11 @@ def render_html(report: dict) -> str:
         else:
             parts.append("<p>No observation list supplied.</p>")
         parts.append("</section>")
-    parts.append("</div><ul>" + "".join(f"<li>{e(note)}</li>" for note in report["notes"]) + "</ul>")
+    parts.append("</div>")
+    if "comparison" in report:
+        comparison = "\n".join(comparison_lines(report["comparison"]))
+        parts.append(f"<h2>Compared with baseline</h2><pre>{e(comparison)}</pre>")
+    parts.append("<ul>" + "".join(f"<li>{e(note)}</li>" for note in report["notes"]) + "</ul>")
     parts.append(f"<p><a href='{CODEX_DOC}'>Codex discovery rules</a> · "
                  f"<a href='{CLAUDE_DOC}'>Claude Code memory</a> · "
                  f"<a href='{CLAUDE_PLUGIN}'>Claude AGENTS.md modes</a> · "
@@ -382,12 +458,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--claude-loaded", type=Path, help="Observed paths or InstructionsLoaded JSONL.")
     parser.add_argument("--goose-context-file", action="append", help="Override Goose context filenames. Repeat per filename.")
     parser.add_argument("--goose-loaded", type=Path, help="Observed paths from a Goose request, as a path list or JSON array.")
+    parser.add_argument("--baseline", type=Path, help="Earlier Inspector JSON report for the same target and working directory.")
     parser.add_argument("--json", action="store_true", help="Write machine-readable output.")
     parser.add_argument("--html", type=Path, help="Save a local standalone HTML report.")
     args = parser.parse_args(argv)
     try:
         root = args.repo.resolve()
         report = make_report(root, anchored(root, args.cwd), anchored(root, args.target), args)
+        if args.baseline:
+            baseline = json.loads(args.baseline.read_text(encoding="utf-8-sig"))
+            report["comparison"] = compare_reports(baseline, report)
         if args.html:
             args.html.write_text(render_html(report), encoding="utf-8")
     except (OSError, ValueError, UnicodeError) as exc:

@@ -27,6 +27,26 @@ This models repository discovery. Global and managed instructions, runtime versi
 
 [Codex instructions guide](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Claude Code memory guide](https://code.claude.com/docs/en/memory) · [Claude AGENTS.md modes](https://github.com/anthropics/claude-code/blob/main/mods/agents-md/README.md) · [Goose context files](https://goose-docs.ai/docs/guides/context-engineering/using-goosehints/)
 
+## Compare before and after
+
+Save a UTF-8 JSON report with the observed paths before changing an instruction file
+or an agent setting.
+Run the same task again and pass its new path list along with the saved report.
+In this example, `after-observed.json` is the path list from the second Codex session.
+
+~~~sh
+python rule_inspector.py --repo fixtures/checkout --cwd cart cart/pricing.py --codex-loaded fixtures/codex-loaded.json --json > before.json
+python rule_inspector.py --repo fixtures/checkout --cwd cart cart/pricing.py --codex-loaded after-observed.json --baseline before.json
+~~~
+
+For files expected at startup in both runs, the comparison shows which
+disappeared from the observation list, which were missing from both lists,
+and which appeared only in the new list. It reports changes to startup
+expectations separately. Use the same repository, working directory, target,
+and evidence collection method for both runs.
+If either run lacks an observation list for an agent, its load differences
+remain undetermined. Add `--json` or `--html report.html` to export the result.
+
 ## Reproduce a Goose session
 
 In the Windows reproduction with Goose CLI 1.60.1, the first request included both root context files when using the default filenames. Setting `CONTEXT_FILE_NAMES=[".goosehints"]` left `AGENTS.md` out of the request while it was still on disk. Starting in the nested directory with the default context filenames also included its `.goosehints`. The [probe](examples/goose_session_probe.py) runs these three sessions against a loopback test provider and compares the fixture markers in the system messages recorded by Goose and received by the endpoint.
